@@ -1,7 +1,3 @@
-include:
-  - path: ../ddns/docker-compose.yml
-    env_file: ../ddns/.env
-
 name: gateway
 services:
   pocketid:
@@ -30,25 +26,6 @@ services:
       - traefik.http.routers.pocketid.rule=Host(`auth.${DOMAIN}`)
       - traefik.http.routers.pocketid.tls.domains[0].main=auth.${DOMAIN}
       - traefik.http.services.pocketid.loadbalancer.server.port=1411
-
-  dns:
-    image: dockurr/dnsmasq:latest
-    ports:
-      - "53:53/udp" #DNS service
-      - "53:53/tcp" #DNS service
-    cap_add:
-      - NET_ADMIN
-    volumes:
-      - ./dnsmasq.conf:/etc/dnsmasq.conf
-    sysctls:
-      - net.ipv4.ip_local_port_range=1024 65000
-    healthcheck:
-      test: ["CMD", "dig", "+time=2", "+tries=1", "@127.0.0.1", "google.com"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-    restart: always
 
   traefik:
     image: traefik:v3
@@ -129,7 +106,7 @@ services:
       - traefik.http.services.homarr.loadbalancer.server.port=7575
 
   trek:
-    image: mauriceboe/trek:latest
+    image: mauriceboe/trek:3.4.1
     container_name: trek
     depends_on:
       - traefik
