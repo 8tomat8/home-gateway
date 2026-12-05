@@ -1,0 +1,17 @@
+apiVersion: 1
+
+providers:
+  - name: monitoring
+    folder: monitoring
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards
+  # Pages that stacks install: <drop-in directory>/dashboards/<stack>/*.json, one folder per stack.
+  - name: stacks
+    type: file
+    allowUiUpdates: false
+    updateIntervalSeconds: 10
+    options:
+      path: /etc/grafana/stack-dashboards
+      foldersFromFilesStructure: true

@@ -1,3 +1,9 @@
+# Monitoring core (README "Monitoring"): restart, OOM order and log size for its four services.
+x-monitoring: &monitoring          # was x-common in media-stack
+  restart: unless-stopped
+  oom_score_adj: 500
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+
 name: gateway
 services:
   pocketid:
@@ -159,9 +165,128 @@ services:
       - traefik.http.routers.trek.service=trek
       - traefik.http.services.trek.loadbalancer.server.port=3000
 
+  victoriametrics:
+    <<: *monitoring
+    container_name: victoriametrics
+    image: victoriametrics/victoria-metrics:v1.156.0
+    user: "1000:1000"
+    mem_limit: 512m
+    memswap_limit: 512m
+    command:
+      - -promscrape.config=/etc/victoriametrics/scrape.yml
+      - -storageDataPath=/storage
+      - -retentionPeriod=1y
+      - -memory.allowedBytes=256MiB
+      - -search.maxConcurrentRequests=2
+      - -promscrape.configCheckInterval=30s      # picks up scrape.d; a broken file keeps the previous config
+    extra_hosts:
+      - host.docker.internal:172.30.0.1          # gateway of the network `monitoring` = this host
+    volumes:
+      - ./monitoring/victoriametrics/scrape.yml:/etc/victoriametrics/scrape.yml:ro
+      - ${CONFIG_PATH}/monitoring/scrape.d:/etc/victoriametrics/scrape.d:ro
+      - ${CONFIG_PATH}/monitoring/victoriametrics:/storage
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8428/health"]
+    networks: [monitoring]
+
+  # No healthcheck: up{job="node-exporter"} covers it.
+  # Network usage comes from Telegraf per-container stats (vpn carries all media-app traffic).
+  node-exporter:
+    <<: *monitoring
+    container_name: node-exporter
+    image: prom/node-exporter:v1.12.1
+    mem_limit: 64m
+    memswap_limit: 64m
+    pid: host
+    read_only: true
+    cap_drop:
+      - ALL
+    command:
+      - --path.rootfs=/host
+      # UGOS rootfs is overlay: default fs-types-exclude minus `overlay`, else `/` is missing and DiskSpaceLow fires forever
+      - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|erofs|sysfs|tracefs)$$
+      # default mount-points-exclude + container overlays under any Docker root (NAS: /volume1/@docker)
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|run/credentials/.+|sys|var/lib/docker/.+|var/lib/containers/storage/.+)($$|/)|/overlay2/[^/]+/merged$$
+    volumes:
+      - /:/host:ro,rslave
+    networks: [monitoring]
+
+  # docker.sock is root-equivalent even :ro; telegraf stays off mynetwork (no egress, no published port).
+  # The socket is mounted only into telegraf and never exposed over the network.
+  # No healthcheck: up{job="telegraf"} covers it.
+  telegraf:
+    <<: *monitoring
+    container_name: telegraf
+    image: telegraf:1.40.3-alpine
+    # 1000 = repo owner: UGOS ACLs on /home deny the image's telegraf uid (100) reading the bind-mounted config.
+    # 121 = docker.sock GID on the NAS
+    user: "1000:121"
+    mem_limit: 128m
+    memswap_limit: 128m
+    environment:
+      - GOMEMLIMIT=96MiB
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./monitoring/telegraf/telegraf.conf:/etc/telegraf/telegraf.conf:ro
+    networks: [monitoring]
+
+  grafana:
+    <<: *monitoring
+    container_name: grafana
+    image: grafana/grafana:13.3.1
+    user: "1000:1000"
+    mem_limit: 1g
+    memswap_limit: 1g
+    depends_on:
+      - victoriametrics
+    environment:
+      - GOMEMLIMIT=800MiB
+      - GF_SERVER_ROOT_URL=https://grafana.ms.${DOMAIN}
+      - GF_AUTH_GENERIC_OAUTH_ENABLED=true
+      - GF_AUTH_GENERIC_OAUTH_NAME=PocketID
+      - GF_AUTH_GENERIC_OAUTH_CLIENT_ID=${GF_AUTH_GENERIC_OAUTH_CLIENT_ID:?}
+      - GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET=${GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET:?}
+      - GF_AUTH_GENERIC_OAUTH_SCOPES=openid profile email
+      - GF_AUTH_GENERIC_OAUTH_AUTH_URL=https://auth.${DOMAIN}/authorize
+      - GF_AUTH_GENERIC_OAUTH_TOKEN_URL=https://auth.${DOMAIN}/api/oidc/token
+      - GF_AUTH_GENERIC_OAUTH_API_URL=https://auth.${DOMAIN}/api/oidc/userinfo
+      - GF_AUTH_GENERIC_OAUTH_USE_PKCE=true
+      - GF_AUTH_GENERIC_OAUTH_AUTO_LOGIN=true
+      - GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH='Admin'
+      - GF_AUTH_DISABLE_LOGIN_FORM=true
+      - GF_AUTH_BASIC_ENABLED=false
+      - GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION=true
+      - GF_ANALYTICS_REPORTING_ENABLED=false
+      - GF_ANALYTICS_CHECK_FOR_UPDATES=false
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/dashboards/overview.json
+      # Interpolated by provisioning files
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:?}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:?}
+      - GRAFANAREADER_PASSWORD=${GRAFANAREADER_PASSWORD:?}
+    volumes:
+      - ${CONFIG_PATH}/monitoring/grafana:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - ${CONFIG_PATH}/monitoring/dashboards:/etc/grafana/stack-dashboards:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+    networks: [monitoring, mynetwork]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=mynetwork
+      # Native PocketID OIDC; no edge auth middleware
+      - traefik.http.routers.grafana.tls=true
+      - traefik.http.routers.grafana.tls.certresolver=le
+      - traefik.http.routers.grafana.tls.domains[0].main=grafana.ms.${DOMAIN}
+      - traefik.http.routers.grafana.rule=Host(`grafana.ms.${DOMAIN}`)
+      - traefik.http.routers.grafana.service=grafana
+      - traefik.http.services.grafana.loadbalancer.server.port=3000
+
 networks:
   mynetwork:
     external: true
+  monitoring:
+    external: true                               # created once, see README "Monitoring"
 
 volumes:
   traefik-le:
